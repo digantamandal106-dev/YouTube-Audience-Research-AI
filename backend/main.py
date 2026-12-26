@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -17,6 +21,14 @@ from backend.schemas import (
     VideoInfo,
 )
 
+load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env", override=False)
+
+DEFAULT_CORS_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+raw_cors = os.getenv("CORS_ORIGINS", DEFAULT_CORS_ORIGINS)
+allowed_origins = [origin.strip().rstrip("/") for origin in raw_cors.split(",") if origin.strip()]
+if not allowed_origins:
+    allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
 app = FastAPI(
     title="YouTube Audience Research AI",
     version="0.1.0",
@@ -25,7 +37,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=allowed_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],

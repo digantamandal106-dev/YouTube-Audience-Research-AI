@@ -3,6 +3,8 @@ import { AlertCircle, Youtube } from 'lucide-react';
 import InputSection from './components/InputSection';
 import Dashboard from './components/Dashboard';
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
 const DEFAULT_OPTIONS = [
   'audience_problems',
   'faqs',
@@ -23,7 +25,7 @@ export default function App() {
   const [healthChecked, setHealthChecked] = useState(false);
 
   useEffect(() => {
-    fetch('/api/health')
+    fetch(`${API_BASE_URL}/api/health`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         setHealth(data);
@@ -56,7 +58,7 @@ export default function App() {
 
     setLoading(true);
     try {
-      const response = await fetch('/api/analyze', {
+      const response = await fetch(`${API_BASE_URL}/api/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -95,7 +97,7 @@ export default function App() {
     setError('');
     setLoading(true);
     try {
-      const response = await fetch('/api/demo', { method: 'POST' });
+      const response = await fetch(`${API_BASE_URL}/api/demo`, { method: 'POST' });
       const rawText = await response.text();
       let payload = null;
       try {
