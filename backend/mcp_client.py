@@ -10,7 +10,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp.client.stdio import get_default_environment, stdio_client
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MCP_SERVER_PATH = PROJECT_ROOT / "server.py"
@@ -67,6 +67,14 @@ def _raise_if_tool_error(payload: dict[str, Any]) -> None:
     raise MCPDataError(error_msg, status_code=400, reason=reason)
 
 
+def _unwrap_exception_group(exc: BaseException) -> BaseException:
+    """Recursively unwrap ExceptionGroup to surface the underlying cause."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        mcp_err = next((e for e in exc.exceptions if isinstance(e, MCPDataError)), None)
+        exc = mcp_err if mcp_err is not None else exc.exceptions[0]
+    return exc
+
+
 def is_youtube_api_configured() -> bool:
     """Check whether YOUTUBE_API_KEY is set in environment or .env without exposing it."""
     load_dotenv(dotenv_path=ENV_PATH, override=False)
@@ -83,62 +91,83 @@ class YouTubeMCPClient:
     def _server_params(self) -> StdioServerParameters:
         if not self.server_path.exists():
             raise MCPDataError(f"MCP server file not found at {self.server_path}.", status_code=500)
+        load_dotenv(dotenv_path=ENV_PATH, override=False)
+        env = get_default_environment()
+        for key in ("YOUTUBE_API_KEY", "PYTHONUNBUFFERED"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
         return StdioServerParameters(
             command=self.python_executable,
             args=[str(self.server_path)],
+            env=env,
             cwd=str(PROJECT_ROOT),
         )
 
     async def list_available_tools(self) -> list[str]:
         """Connect to server.py over stdio and return exposed tool names."""
-        async with stdio_client(self._server_params()) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                tools_result = await session.list_tools()
-                return [tool.name for tool in tools_result.tools]
+        try:
+            async with stdio_client(self._server_params()) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools_result = await session.list_tools()
+                    return [tool.name for tool in tools_result.tools]
+        except BaseException as exc:
+            unwrapped = _unwrap_exception_group(exc)
+            if isinstance(unwrapped, MCPDataError):
+                raise unwrapped from exc
+            raise unwrapped
 
     async def fetch_research_bundle(self, video_url: str, max_comments: int) -> dict[str, Any]:
         """Fetch video details, channel details, and comments via the MCP server."""
         warnings: list[str] = []
+        video_data: dict[str, Any] = {}
+        channel_data: dict[str, Any] | None = None
+        comments_data: dict[str, Any] = {}
 
-        async with stdio_client(self._server_params()) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
+        try:
+            async with stdio_client(self._server_params()) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
 
-                # 1. Video details
-                video_res = await session.call_tool("get_video_details", {"video_url": video_url})
-                video_data = _parse_tool_json(video_res)
-                _raise_if_tool_error(video_data)
+                    # 1. Video details
+                    video_res = await session.call_tool("get_video_details", {"video_url": video_url})
+                    video_data = _parse_tool_json(video_res)
 
-                # 2. Channel details (non-fatal if unavailable)
-                channel_data: dict[str, Any] | None = None
-                channel_id = video_data.get("channel_id")
-                if channel_id:
-                    try:
-                        channel_res = await session.call_tool("get_channel_details", {"channel_id": channel_id})
-                        parsed_channel = _parse_tool_json(channel_res)
-                        if "error" in parsed_channel:
-                            warnings.append(f"Channel details unavailable: {parsed_channel['error']}")
-                        else:
-                            channel_data = parsed_channel
-                    except MCPDataError as exc:
-                        warnings.append(f"Channel details unavailable: {exc.message}")
+                    if "error" not in video_data:
+                        # 2. Channel details (non-fatal if unavailable)
+                        channel_id = video_data.get("channel_id")
+                        if channel_id:
+                            channel_res = await session.call_tool("get_channel_details", {"channel_id": channel_id})
+                            parsed_channel = _parse_tool_json(channel_res)
+                            if "error" in parsed_channel:
+                                warnings.append(f"Channel details unavailable: {parsed_channel['error']}")
+                            else:
+                                channel_data = parsed_channel
 
-                # 3. Video comments
-                comments_res = await session.call_tool(
-                    "get_video_comments",
-                    {"video_url": video_url, "max_comments": max_comments},
-                )
-                comments_data = _parse_tool_json(comments_res)
-                _raise_if_tool_error(comments_data)
+                        # 3. Video comments
+                        comments_res = await session.call_tool(
+                            "get_video_comments",
+                            {"video_url": video_url, "max_comments": max_comments},
+                        )
+                        comments_data = _parse_tool_json(comments_res)
+        except BaseException as exc:
+            unwrapped = _unwrap_exception_group(exc)
+            if isinstance(unwrapped, MCPDataError):
+                raise unwrapped from exc
+            raise unwrapped
 
-                if "partial_error" in comments_data:
-                    partial_err = comments_data["partial_error"]
-                    warnings.append(f"Partial comments collected: {partial_err.get('error', 'API limit reached')}")
+        # Raise tool-level errors outside the AnyIO TaskGroup context.
+        _raise_if_tool_error(video_data)
+        _raise_if_tool_error(comments_data)
 
-                return {
-                    "video": video_data,
-                    "channel": channel_data,
-                    "comments": comments_data.get("comments", []),
-                    "warnings": warnings,
-                }
+        if "partial_error" in comments_data:
+            partial_err = comments_data["partial_error"]
+            warnings.append(f"Partial comments collected: {partial_err.get('error', 'API limit reached')}")
+
+        return {
+            "video": video_data,
+            "channel": channel_data,
+            "comments": comments_data.get("comments", []),
+            "warnings": warnings,
+        }
