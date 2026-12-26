@@ -14,9 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from google import genai
-from google.genai import errors as genai_errors
-from google.genai import types as genai_types
 from pydantic import BaseModel, Field
 
 from backend.analyzer import CommentAnalyzer, _clean_text, _is_meaningful, _to_rep_comment
@@ -138,14 +135,19 @@ class GeminiAnalyzer(CommentAnalyzer):
             "grounded strictly in the collected comments."
         )
 
-    def _get_client(self) -> genai.Client:
+    def _get_client(self) -> Any:
+        from google import genai
+
         load_dotenv(dotenv_path=ENV_PATH, override=False)
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
             raise GeminiAnalyzerError("GEMINI_API_KEY is not configured.", retryable=False)
         return genai.Client(api_key=api_key)
 
-    def _call_with_retry(self, client: genai.Client, prompt: str) -> _GeminiBatchOutput:
+    def _call_with_retry(self, client: Any, prompt: str) -> _GeminiBatchOutput:
+        from google.genai import errors as genai_errors
+        from google.genai import types as genai_types
+
         last_error: Exception | None = None
         for attempt in range(MAX_RETRIES + 1):
             try:
@@ -258,6 +260,7 @@ class GeminiAnalyzer(CommentAnalyzer):
             )
 
             batch_out = self._call_with_retry(client, prompt)
+            del lines, prompt
             remap = lambda idxs: [start + i for i in _valid_indices(idxs, len(batch))]
 
             for prob in batch_out.audience_problems:

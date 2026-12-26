@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
+import gc
 import os
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.analyzer import KeywordBaselineAnalyzer
-from backend.demo_data import build_demo_response
-from backend.gemini_analyzer import GeminiAnalyzer, GeminiAnalyzerError, get_gemini_config
 from backend.mcp_client import MCPDataError, YouTubeMCPClient, is_youtube_api_configured
 from backend.schemas import (
     AnalyzeRequest,
@@ -21,7 +20,13 @@ from backend.schemas import (
     VideoInfo,
 )
 
-load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env", override=False)
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+load_dotenv(dotenv_path=ENV_PATH, override=False)
+
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+HEALTH_CACHE_TTL_SECONDS = 300
+_cached_tools: list[str] = []
+_cached_tools_at: float = 0.0
 
 DEFAULT_CORS_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
 raw_cors = os.getenv("CORS_ORIGINS", DEFAULT_CORS_ORIGINS)
@@ -44,24 +49,34 @@ app.add_middleware(
 )
 
 mcp_client = YouTubeMCPClient()
-keyword_analyzer = KeywordBaselineAnalyzer()
+
+
+def _read_gemini_env() -> tuple[bool, str]:
+    """Read Gemini configuration from env without importing google-genai."""
+    load_dotenv(dotenv_path=ENV_PATH, override=False)
+    configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    return configured, model
 
 
 @app.get("/api/health", response_model=HealthResponse)
 async def health_check() -> HealthResponse:
-    """Verify backend, MCP server tool discovery, and API key presence (without exposing secrets)."""
-    tools: list[str] = []
-    try:
-        tools = await mcp_client.list_available_tools()
-    except Exception:
-        tools = []
+    """Verify backend, MCP server tool discovery (cached), and API key presence without exposing secrets."""
+    global _cached_tools, _cached_tools_at
+    now = time.monotonic()
+    if not _cached_tools or (now - _cached_tools_at) > HEALTH_CACHE_TTL_SECONDS:
+        try:
+            _cached_tools = await mcp_client.list_available_tools()
+            _cached_tools_at = now
+        except Exception:
+            _cached_tools = []
 
-    gemini_configured, gemini_model = get_gemini_config()
+    gemini_configured, gemini_model = _read_gemini_env()
 
     return HealthResponse(
         status="ok",
         mcp_server_path_exists=mcp_client.server_path.exists(),
-        mcp_tools_available=tools,
+        mcp_tools_available=_cached_tools,
         youtube_api_configured=is_youtube_api_configured(),
         gemini_configured=gemini_configured,
         gemini_model=gemini_model,
@@ -117,10 +132,13 @@ async def analyze_video(request: AnalyzeRequest) -> AnalyzeResponse:
 
     comments = bundle.get("comments", [])
     warnings = list(bundle.get("warnings", []))
-    gemini_configured, gemini_model = get_gemini_config()
+    del bundle
+    gemini_configured, gemini_model = _read_gemini_env()
     fallback_used = False
 
     if gemini_configured:
+        from backend.gemini_analyzer import GeminiAnalyzer, GeminiAnalyzerError
+
         try:
             analysis = GeminiAnalyzer(model=gemini_model).analyze(
                 video_title=video_info.title,
@@ -128,20 +146,27 @@ async def analyze_video(request: AnalyzeRequest) -> AnalyzeResponse:
                 options=request.options,
             )
         except GeminiAnalyzerError as exc:
+            from backend.analyzer import KeywordBaselineAnalyzer
+
             fallback_used = True
             warnings.append(f"Gemini analysis unavailable ({exc.message}); using KeywordBaselineAnalyzer fallback.")
-            analysis = keyword_analyzer.analyze(
+            analysis = KeywordBaselineAnalyzer().analyze(
                 video_title=video_info.title,
                 comments=comments,
                 options=request.options,
             )
     else:
+        from backend.analyzer import KeywordBaselineAnalyzer
+
         warnings.append("GEMINI_API_KEY not configured; using KeywordBaselineAnalyzer.")
-        analysis = keyword_analyzer.analyze(
+        analysis = KeywordBaselineAnalyzer().analyze(
             video_title=video_info.title,
             comments=comments,
             options=request.options,
         )
+
+    del comments
+    gc.collect()
 
     return AnalyzeResponse(
         data_source="live_mcp",
@@ -167,4 +192,6 @@ async def analyze_video(request: AnalyzeRequest) -> AnalyzeResponse:
 @app.post("/api/demo", response_model=AnalyzeResponse)
 async def analyze_demo() -> AnalyzeResponse:
     """Return an explicit mock demo dataset so users can preview the UI without API usage."""
+    from backend.demo_data import build_demo_response
+
     return build_demo_response()
