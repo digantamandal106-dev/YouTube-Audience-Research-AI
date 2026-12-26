@@ -15,8 +15,14 @@ A local full-stack YouTube Audience Research AI web application powered by a **Y
 
 ## Local Setup
 
-### 1. Configure Environment Variables
-Copy `.env.example` to `.env` and add your keys (never commit `.env`):
+### 1. Register for API Keys & Configure Environment Variables
+1. **YouTube Data API v3 Key (Required)**:
+   - Enable the API: https://console.cloud.google.com/apis/library/youtube.googleapis.com
+   - Create an API key: https://console.cloud.google.com/apis/credentials
+2. **Gemini API Key (Optional — enables semantic AI analysis)**:
+   - Create a free API key in Google AI Studio: https://aistudio.google.com/apikey
+
+Copy `.env.example` to `.env` and paste your keys (never commit `.env`):
 ```env
 YOUTUBE_API_KEY=your_youtube_api_key_here
 GEMINI_API_KEY=your_gemini_api_key_here
